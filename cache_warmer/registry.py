@@ -57,30 +57,32 @@ def _get_token(image: str) -> str | None:
         return None
 
 
+def _manifest_digest(
+    base_url: str, image: str, tag: str, timeout: int = HTTP_TIMEOUT, **headers: str
+) -> str | None:
+    """Return the digest the registry at base_url serves for image:tag."""
+    url = (
+        f"{base_url}/v2/{urllib.parse.quote(image, safe='/')}/"
+        f"manifests/{urllib.parse.quote(tag)}"
+    )
+    req = urllib.request.Request(
+        url, headers={"Accept": MANIFEST_ACCEPT, "User-Agent": USER_AGENT, **headers}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+            return resp.headers.get("Docker-Content-Digest")
+    except urllib.error.URLError as exc:
+        logger.warning("manifest fetch failed %s %s:%s: %s", base_url, image, tag, exc)
+        return None
+
+
 def get_upstream_digest(image: str, tag: str) -> str | None:
     """Return the current manifest digest from Docker Hub."""
     token = _get_token(image)
     if not token:
         return None
-    url = f"{UPSTREAM_URL}/v2/{urllib.parse.quote(image, safe='/')}/manifests/{urllib.parse.quote(tag)}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": MANIFEST_ACCEPT,
-            "User-Agent": USER_AGENT,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            resp.read()
-            return resp.headers.get("Docker-Content-Digest")
-    except urllib.error.HTTPError as exc:
-        logger.warning("upstream manifest failed %s:%s: %d", image, tag, exc.code)
-        return None
-    except urllib.error.URLError as exc:
-        logger.warning("upstream manifest failed %s:%s: %s", image, tag, exc)
-        return None
+    return _manifest_digest(UPSTREAM_URL, image, tag, Authorization=f"Bearer {token}")
 
 
 def _invalidate_tag(registry_dir: str, image: str, tag: str) -> bool:
@@ -105,20 +107,7 @@ def _invalidate_tag(registry_dir: str, image: str, tag: str) -> bool:
 
 def _pull_manifest(local_url: str, image: str, tag: str) -> str | None:
     """Pull manifest through the local registry, returning the digest it served."""
-    url = (
-        f"{local_url}/v2/{urllib.parse.quote(image, safe='/')}/"
-        f"manifests/{urllib.parse.quote(tag)}"
-    )
-    req = urllib.request.Request(
-        url, headers={"Accept": MANIFEST_ACCEPT, "User-Agent": USER_AGENT}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT * 5) as resp:
-            resp.read()
-            return resp.headers.get("Docker-Content-Digest")
-    except urllib.error.URLError as exc:
-        logger.error("pull-through failed %s:%s: %s", image, tag, exc)
-        return None
+    return _manifest_digest(local_url, image, tag, timeout=HTTP_TIMEOUT * 5)
 
 
 def run(config) -> None:
