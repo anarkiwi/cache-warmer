@@ -1,6 +1,8 @@
 import urllib.error
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cache_warmer import registry
 
 
@@ -58,7 +60,16 @@ def test_get_token_failure():
     assert token is None
 
 
-def test_get_upstream_digest_success():
+@pytest.mark.parametrize(
+    "fetch",
+    [
+        lambda: registry.get_upstream_digest("library/ubuntu", "22.04"),
+        lambda: registry._pull_manifest(
+            "http://registry:5000", "library/ubuntu", "22.04"
+        ),
+    ],
+)
+def test_manifest_digest_success(fetch):
     resp = MagicMock()
     resp.__enter__ = lambda s: s
     resp.__exit__ = MagicMock(return_value=False)
@@ -66,7 +77,7 @@ def test_get_upstream_digest_success():
     resp.headers = {"Docker-Content-Digest": "sha256:newdigest"}
     with patch("cache_warmer.registry._get_token", return_value="tok"):
         with patch("urllib.request.urlopen", return_value=resp):
-            digest = registry.get_upstream_digest("library/ubuntu", "22.04")
+            digest = fetch()
     assert digest == "sha256:newdigest"
 
 
@@ -99,19 +110,6 @@ def test_invalidate_tag(tmp_path):
 def test_invalidate_tag_already_gone(tmp_path):
     result = registry._invalidate_tag(str(tmp_path), "library/ubuntu", "22.04")
     assert result is True
-
-
-def test_pull_manifest_success():
-    resp = MagicMock()
-    resp.__enter__ = lambda s: s
-    resp.__exit__ = MagicMock(return_value=False)
-    resp.read = MagicMock(return_value=b"manifest")
-    resp.headers = {"Docker-Content-Digest": "sha256:newdigest"}
-    with patch("urllib.request.urlopen", return_value=resp):
-        digest = registry._pull_manifest(
-            "http://registry:5000", "library/ubuntu", "22.04"
-        )
-    assert digest == "sha256:newdigest"
 
 
 def test_pull_manifest_failure():

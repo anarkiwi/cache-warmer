@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cache_warmer import acng
 
 
@@ -84,19 +86,10 @@ def test_prewarm_logs_error_on_failure(tmp_path):
     mock_run.assert_called_once()
 
 
-def test_run_skips_bad_matrix_entry():
+@pytest.mark.parametrize("entry", ["bad-entry", "unknown:release:amd64"])
+def test_run_skips_unusable_matrix_entry(entry):
     cfg = MagicMock()
-    cfg.apt_cacher_ng.matrix = ["bad-entry"]
-    cfg.apt_cacher_ng.extras_dir = "/nonexistent"
-    cfg.apt_cacher_ng.url = "http://proxy:3142"
-    with patch("cache_warmer.acng._prewarm") as mock_pw:
-        acng.run(cfg)
-    mock_pw.assert_not_called()
-
-
-def test_run_skips_unknown_distro():
-    cfg = MagicMock()
-    cfg.apt_cacher_ng.matrix = ["unknown:release:amd64"]
+    cfg.apt_cacher_ng.matrix = [entry]
     cfg.apt_cacher_ng.extras_dir = "/nonexistent"
     cfg.apt_cacher_ng.url = "http://proxy:3142"
     with patch("cache_warmer.acng._prewarm") as mock_pw:

@@ -37,3 +37,8 @@ disable = [
 
 [tool.pylint.format]
 max-line-length = 88
+
+[tool.pysayme]
+roots = ["cache_warmer", "tests"]
+strict-roots = true
+strict-reasons = true

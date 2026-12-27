@@ -1,6 +1,7 @@
 import urllib.error
 from unittest.mock import MagicMock, patch
 
+import pytest
 from packaging.version import Version
 
 from cache_warmer import proxpi
@@ -139,22 +140,12 @@ def test_trigger_cache_failure():
     assert result is False
 
 
-def test_run_no_cached_packages(tmp_path):
-    cfg = MagicMock()
-    cfg.proxpi.url = "http://proxy:5001"
-    cfg.proxpi.cache_dir = str(tmp_path)
-    cfg.proxpi.workers = 1
-
-    with patch("cache_warmer.proxpi._discover_endpoints", return_value=["/index"]):
-        with patch("cache_warmer.proxpi._warm_package", return_value=(0, 0)) as mock_wp:
-            proxpi.run(cfg)
-    mock_wp.assert_not_called()
-
-
-def test_run_with_cached_wheel(tmp_path):
+@pytest.mark.parametrize("wheels", [[], ["requests-2.31.0-py3-none-any.whl"]])
+def test_run_warms_each_cached_package(tmp_path, wheels):
     pkg_dir = tmp_path / "requests" / "packages"
-    pkg_dir.mkdir(parents=True)
-    (pkg_dir / "requests-2.31.0-py3-none-any.whl").touch()
+    for wheel in wheels:
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / wheel).touch()
 
     cfg = MagicMock()
     cfg.proxpi.url = "http://proxy:5001"
@@ -164,7 +155,7 @@ def test_run_with_cached_wheel(tmp_path):
     with patch("cache_warmer.proxpi._discover_endpoints", return_value=["/index"]):
         with patch("cache_warmer.proxpi._warm_package", return_value=(1, 1)) as mock_wp:
             proxpi.run(cfg)
-    mock_wp.assert_called_once()
+    assert mock_wp.call_count == len(wheels)
 
 
 def test_warm_package_no_index():

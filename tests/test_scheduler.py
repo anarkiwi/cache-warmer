@@ -2,6 +2,8 @@ import datetime
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from cache_warmer import scheduler
 
 
@@ -16,31 +18,18 @@ def _mock_datetime(m, fixed_now):
     m.timedelta = datetime.timedelta
 
 
-def test_next_run_before_window():
+@pytest.mark.parametrize(
+    "hour, minute, day",
+    [(0, 30, 15), (7, 0, 16), (3, 0, 16)],
+    ids=["before-window", "after-window", "mid-window"],
+)
+def test_next_run_time(hour, minute, day):
+    now = _now_at(hour, minute)
     with patch("cache_warmer.scheduler.datetime") as m:
-        _mock_datetime(m, _now_at(0, 30))
+        _mock_datetime(m, now)
         with patch("cache_warmer.scheduler.random.randint", return_value=0):
             result = scheduler.next_run_time("Pacific/Auckland", "01:00", "06:00")
-    assert result.hour == 1
-    assert result.minute == 0
-    assert result.date() == datetime.date(2026, 1, 15)
-
-
-def test_next_run_after_window_schedules_tomorrow():
-    with patch("cache_warmer.scheduler.datetime") as m:
-        _mock_datetime(m, _now_at(7, 0))
-        with patch("cache_warmer.scheduler.random.randint", return_value=0):
-            result = scheduler.next_run_time("Pacific/Auckland", "01:00", "06:00")
-    assert result.date() == datetime.date(2026, 1, 16)
-    assert result.hour == 1
-
-
-def test_next_run_mid_window_can_be_any_time_in_window():
-    with patch("cache_warmer.scheduler.datetime") as m:
-        _mock_datetime(m, _now_at(3, 0))
-        with patch("cache_warmer.scheduler.random.randint", return_value=0):
-            result = scheduler.next_run_time("Pacific/Auckland", "01:00", "06:00")
-    assert result.date() == datetime.date(2026, 1, 16)
+    assert result == datetime.datetime(2026, 1, day, 1, 0, tzinfo=now.tzinfo)
 
 
 def test_sleep_until_in_past_does_not_sleep():
