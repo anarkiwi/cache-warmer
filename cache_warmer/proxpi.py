@@ -4,7 +4,10 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
+
+from tqdm import tqdm
 
 from packaging.utils import (
     InvalidSdistFilename,
@@ -56,7 +59,7 @@ def _discover_endpoints(base_url: str) -> list:
     return endpoints
 
 
-def scan_cache(cache_dir: str) -> tuple:
+def scan_cache(cache_dir: str, demand=None) -> tuple:
     wheel_combos: dict = {}
     sdist_packages: set = set()
     cached_filenames: set = set()
@@ -79,6 +82,8 @@ def scan_cache(cache_dir: str) -> tuple:
             ):
                 continue
             cached_filenames.add(name)
+            if demand is not None and name not in demand:
+                continue
             try:
                 if name.endswith(".whl"):
                     pkg, ver, _, tags = parse_wheel_filename(name)
@@ -113,17 +118,29 @@ def _fetch_index(base_url: str, endpoints: list, name: str) -> tuple:
     return None, None
 
 
-def _trigger_cache(base_url: str, endpoint: str, name: str, filename: str) -> bool:
-    url = f"{base_url}{endpoint}/{urllib.parse.quote(name)}/{urllib.parse.quote(filename)}"
+class _LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def _trigger_cache(base_url: str, endpoint: str, name: str, filename: str) -> str:
+    url = f"{base_url}{endpoint}/{urllib.parse.quote(name)}/{urllib.parse.quote(filename, safe='')}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT * 5) as resp:
+        with urllib.request.build_opener(_LocalOnly).open(
+            req, timeout=HTTP_TIMEOUT * 5
+        ) as resp:
             while resp.read(1 << 16):
                 pass
-        return True
+        return "served"
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if 300 <= exc.code < 400:
+            return "redirected"
+        logger.error("download failed %s: %s", filename, exc)
     except urllib.error.URLError as exc:
         logger.error("download failed %s: %s", filename, exc)
-        return False
+    return "failed"
 
 
 def _warm_package(
@@ -133,10 +150,10 @@ def _warm_package(
     cached_combos: list,
     has_sdist: bool,
     cached_filenames: set,
-) -> tuple:
+) -> dict:
     endpoint, idx = _fetch_index(base_url, endpoints, name)
     if not idx or not endpoint:
-        return 0, 0
+        return {"": "failed"}
 
     allow_pre = any(v.is_prerelease for _, v in cached_combos)
     by_tag: dict = {}
@@ -165,74 +182,74 @@ def _warm_package(
         except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
             continue
 
-    attempted = succeeded = 0
-    seen: set = set()
-
-    for tag_key, cached_ver in cached_combos:
-        match = by_tag.get(tag_key)
-        if not match:
-            continue
-        latest_ver, fname = match
-        if fname in seen or fname in cached_filenames or latest_ver <= cached_ver:
-            continue
-        seen.add(fname)
-        attempted += 1
-        if _trigger_cache(base_url, endpoint, name, fname):
-            succeeded += 1
-            logger.info("warmed %s %s tag=%s-%s-%s", name, latest_ver, *tag_key)
-
-    if has_sdist and latest_sdist is not None:
-        sdist_ver, fname = latest_sdist
-        if fname not in cached_filenames and fname not in seen:
-            attempted += 1
-            if _trigger_cache(base_url, endpoint, name, fname):
-                succeeded += 1
-                logger.info("warmed sdist %s %s", name, sdist_ver)
-
-    return attempted, succeeded
+    wanted = {
+        by_tag[key][1]
+        for key, version in cached_combos
+        if key in by_tag and by_tag[key][0] > version
+    }
+    if has_sdist and latest_sdist:
+        wanted.add(latest_sdist[1])
+    return {
+        filename: _trigger_cache(base_url, endpoint, name, filename)
+        for filename in sorted(wanted - cached_filenames)
+    }
 
 
-def run(config) -> None:
-    base_url = config.proxpi.url.rstrip("/")
+def run(config, demand=None, recent=()) -> Counter:
+    cfg = config.proxpi
+    base_url = cfg.url.rstrip("/")
     endpoints = _discover_endpoints(base_url)
-    logger.info("proxpi endpoints: %s", endpoints)
-
-    wheel_combos, sdist_packages, cached_filenames = scan_cache(config.proxpi.cache_dir)
-    per_package: dict = {}
-    for (cn, py, abi, plat), ver in wheel_combos.items():
-        per_package.setdefault(cn, []).append(((py, abi, plat), ver))
-    for cn in sdist_packages:
-        per_package.setdefault(cn, [])
-
-    logger.info(
-        "cache: %d packages, %d wheel combos, %d sdist packages, %d files",
-        len(per_package),
-        len(wheel_combos),
-        len(sdist_packages),
-        len(cached_filenames),
-    )
-
-    total_a = total_s = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=config.proxpi.workers) as ex:
-        futs = {
-            ex.submit(
+    wheels, sdists, cached = scan_cache(cfg.cache_dir, demand)
+    packages = {name: [] for name in sdists}
+    priority = Counter()
+    for (name, py, abi, plat), ver in wheels.items():
+        packages.setdefault(name, []).append(((py, abi, plat), ver))
+    if demand:
+        for filename, count in demand.items():
+            name = canonicalize_name(filename.split("-", 1)[0])
+            priority[name] += count
+    excluded = cached.union(recent)
+    counts = Counter()
+    attempted = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=cfg.workers) as executor:
+        futures = {
+            executor.submit(
                 _warm_package,
                 base_url,
                 endpoints,
                 pkg,
-                combos,
-                pkg in sdist_packages,
-                cached_filenames,
+                packages[pkg],
+                pkg in sdists,
+                excluded,
             ): pkg
-            for pkg, combos in sorted(per_package.items())
+            for pkg in sorted(packages, key=lambda pkg: (-priority[pkg], pkg))
         }
-        for fut in concurrent.futures.as_completed(futs):
-            pkg = futs[fut]
+        for future in tqdm(
+            concurrent.futures.as_completed(futures),
+            total=len(futures),
+            desc="Proxpi",
+            unit="package",
+            mininterval=10,
+        ):
             try:
-                attempted, succeeded = fut.result()
-                total_a += attempted
-                total_s += succeeded
+                outcomes = future.result()
+                if not outcomes:
+                    counts["unchanged"] += 1
+                for filename, outcome in outcomes.items():
+                    if outcome == "failed":
+                        counts["failed"] += 1
+                    else:
+                        if outcome == "redirected":
+                            counts["redirected"] += 1
+                        attempted.add(filename)
             except Exception:
-                logger.exception("worker error for %s", pkg)
-
-    logger.info("proxpi done: attempted=%d succeeded=%d", total_a, total_s)
+                counts["failed"] += 1
+                logger.exception("worker error for %s", futures[future])
+    found = {}
+    for path in Path(cfg.cache_dir).glob("*/packages/**/*"):
+        if path.name in attempted and path.is_file():
+            found[path.name] = path.stat().st_size
+    counts["success"] = len(found)
+    counts["bytes"] = sum(found.values())
+    counts["unverified"] = len(attempted - found.keys())
+    return counts

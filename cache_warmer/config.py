@@ -13,21 +13,27 @@ class ScheduleConfig:
 @dataclasses.dataclass
 class AcngConfig:
     url: str
-    matrix: list
-    extras_dir: str
+    matrix: list = dataclasses.field(default_factory=list)
+    extras_dir: str = "/config/acng-extras"
 
 
 @dataclasses.dataclass
 class ProxpiConfig:
     url: str
     cache_dir: str
-    workers: int
+    workers: int = 8
 
 
 @dataclasses.dataclass
 class DockerRegistryConfig:
     url: str
     cache_dir: str
+    exclude_prefixes: list[str] = dataclasses.field(
+        default_factory=lambda: ["tactira/"]
+    )
+    hot_tags: list[str] = dataclasses.field(default_factory=list)
+    platforms: list[str] = dataclasses.field(default_factory=lambda: ["linux/amd64"])
+    layer_budget_bytes: int = 0
 
 
 @dataclasses.dataclass
@@ -36,37 +42,17 @@ class Config:
     apt_cacher_ng: AcngConfig
     proxpi: ProxpiConfig
     docker_registry: DockerRegistryConfig | None = None
+    demand_file: str | None = None
 
 
 def load(path: str) -> Config:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
-    sched = data["schedule"]
-    acng = data["apt_cacher_ng"]
-    prox = data["proxpi"]
     dr = data.get("docker_registry")
     return Config(
-        schedule=ScheduleConfig(
-            timezone=sched["timezone"],
-            window_start=sched["window_start"],
-            window_end=sched["window_end"],
-        ),
-        apt_cacher_ng=AcngConfig(
-            url=acng["url"],
-            matrix=acng.get("matrix", []),
-            extras_dir=acng.get("extras_dir", "/config/acng-extras"),
-        ),
-        proxpi=ProxpiConfig(
-            url=prox["url"],
-            cache_dir=prox["cache_dir"],
-            workers=prox.get("workers", 8),
-        ),
-        docker_registry=(
-            DockerRegistryConfig(
-                url=dr["url"],
-                cache_dir=dr["cache_dir"],
-            )
-            if dr
-            else None
-        ),
+        schedule=ScheduleConfig(**data["schedule"]),
+        apt_cacher_ng=AcngConfig(**data["apt_cacher_ng"]),
+        proxpi=ProxpiConfig(**data["proxpi"]),
+        docker_registry=DockerRegistryConfig(**dr) if dr else None,
+        demand_file=data.get("demand_file"),
     )
