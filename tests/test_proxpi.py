@@ -1,4 +1,6 @@
 import urllib.error
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -110,34 +112,30 @@ def test_fetch_index_all_404():
     assert result is None
 
 
-def test_trigger_cache_success():
-    resp = MagicMock()
-    resp.__enter__ = lambda s: s
-    resp.__exit__ = MagicMock(return_value=False)
-    resp.read = MagicMock(side_effect=[b"data", b""])
+def test_redirect_stays_local():
+    paths = []
 
-    with patch("urllib.request.urlopen", return_value=resp):
-        result = proxpi._trigger_cache(
-            "http://proxy:5001",
-            "/index",
-            "requests",
-            "requests-2.32.0-py3-none-any.whl",
-        )
-    assert result is True
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # pylint: disable=invalid-name
+            paths.append(self.path)
+            if self.path.endswith("large"):
+                self.send_response(302)
+                self.send_header("Location", "/upstream")
+            else:
+                self.send_response(200)
+            self.end_headers()
 
-
-def test_trigger_cache_failure():
-    with patch(
-        "urllib.request.urlopen",
-        side_effect=urllib.error.URLError("connection refused"),
-    ):
-        result = proxpi._trigger_cache(
-            "http://proxy:5001",
-            "/index",
-            "requests",
-            "requests-2.32.0-py3-none-any.whl",
-        )
-    assert result is False
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            assert proxpi._trigger_cache(url, "/index", "p", "large") == "redirected"
+            assert proxpi._trigger_cache(url, "/index", "p", "small") == "served"
+            assert paths == ["/index/p/large", "/index/p/small"]
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
 
 
 @pytest.mark.parametrize("wheels", [[], ["requests-2.31.0-py3-none-any.whl"]])
@@ -153,33 +151,34 @@ def test_run_warms_each_cached_package(tmp_path, wheels):
     cfg.proxpi.workers = 1
 
     with patch("cache_warmer.proxpi._discover_endpoints", return_value=["/index"]):
-        with patch("cache_warmer.proxpi._warm_package", return_value=(1, 1)) as mock_wp:
+        with patch("cache_warmer.proxpi._warm_package", return_value={}) as mock_wp:
             proxpi.run(cfg)
     assert mock_wp.call_count == len(wheels)
 
 
 def test_warm_package_no_index():
     with patch("cache_warmer.proxpi._fetch_index", return_value=(None, None)):
-        attempted, succeeded = proxpi._warm_package(
+        result = proxpi._warm_package(
             "http://proxy:5001", ["/index"], "requests", [], False, set()
         )
-    assert attempted == 0
-    assert succeeded == 0
+    assert result == {"": "failed"}
 
 
-def test_warm_package_triggers_newer_wheel():
-    index_data = {
-        "files": [{"filename": "requests-2.32.0-py3-none-any.whl", "yanked": False}]
-    }
-    cached_combos = [(("py3", "none", "any"), Version("2.31.0"))]
-
+@pytest.mark.parametrize(
+    "filename,sdist",
+    [("requests-2.32.0-py3-none-any.whl", False), ("requests-2.32.0.tar.gz", True)],
+)
+def test_warm_package_triggers_newer_distribution(filename, sdist):
+    index_data = {"files": [{"filename": filename}]}
+    cached_combos = [] if sdist else [(("py3", "none", "any"), Version("2.31.0"))]
     with patch("cache_warmer.proxpi._fetch_index", return_value=("/index", index_data)):
-        with patch("cache_warmer.proxpi._trigger_cache", return_value=True) as mock_tc:
-            attempted, succeeded = proxpi._warm_package(
-                "http://proxy:5001", ["/index"], "requests", cached_combos, False, set()
+        with patch(
+            "cache_warmer.proxpi._trigger_cache", return_value="served"
+        ) as mock_tc:
+            result = proxpi._warm_package(
+                "http://proxy:5001", ["/index"], "requests", cached_combos, sdist, set()
             )
-    assert attempted == 1
-    assert succeeded == 1
+    assert result == {index_data["files"][0]["filename"]: "served"}
     mock_tc.assert_called_once()
 
 
@@ -192,7 +191,7 @@ def test_warm_package_skips_already_cached_file():
 
     with patch("cache_warmer.proxpi._fetch_index", return_value=("/index", index_data)):
         with patch("cache_warmer.proxpi._trigger_cache") as mock_tc:
-            attempted, _ = proxpi._warm_package(
+            result = proxpi._warm_package(
                 "http://proxy:5001",
                 ["/index"],
                 "requests",
@@ -200,7 +199,7 @@ def test_warm_package_skips_already_cached_file():
                 False,
                 cached_files,
             )
-    assert attempted == 0
+    assert result == {}
     mock_tc.assert_not_called()
 
 
@@ -218,14 +217,34 @@ def test_warm_package_skips_yanked():
     mock_tc.assert_not_called()
 
 
-def test_warm_package_triggers_newer_sdist():
-    index_data = {"files": [{"filename": "requests-2.32.0.tar.gz", "yanked": False}]}
+def test_warm_only_demanded_files_and_confirm_on_disk(tmp_path):
+    folder = tmp_path / "pypi" / "packages"
+    folder.mkdir(parents=True)
+    old = "requests-1-py3-none-any.whl"
+    new = "requests-2-py3-none-any.whl"
+    (folder / old).touch()
+    (folder / "other-1-py3-none-any.whl").touch()
+    cfg = MagicMock()
+    cfg.proxpi.cache_dir = str(tmp_path)
+    cfg.proxpi.workers = 1
 
-    with patch("cache_warmer.proxpi._fetch_index", return_value=("/index", index_data)):
-        with patch("cache_warmer.proxpi._trigger_cache", return_value=True) as mock_tc:
-            attempted, succeeded = proxpi._warm_package(
-                "http://proxy:5001", ["/index"], "requests", [], True, set()
-            )
-    assert attempted == 1
-    assert succeeded == 1
-    mock_tc.assert_called_once()
+    def store(*_args):
+        (folder / new).write_bytes(b"abc")
+        return "served"
+
+    with (
+        patch.object(proxpi, "_discover_endpoints", return_value=["/index"]),
+        patch.object(
+            proxpi,
+            "_fetch_index",
+            return_value=("/index", {"files": [{"filename": new}]}),
+        ),
+        patch.object(proxpi, "_trigger_cache", return_value="redirected") as trigger,
+    ):
+        assert proxpi.run(cfg, {old: 2}, [new])["unchanged"] == 1
+        trigger.assert_not_called()
+        counts = proxpi.run(cfg, {old: 2})
+        assert counts["redirected"] == counts["unverified"] == 1
+        trigger.side_effect = store
+        counts = proxpi.run(cfg, {old: 2})
+        assert counts["bytes"] == 3 and counts["success"] == 1

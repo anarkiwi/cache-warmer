@@ -1,8 +1,15 @@
+"""Refresh Docker Hub tags and warm selected platforms through a local mirror."""
+
+import hashlib
 import json
 import logging
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
+from http.client import HTTPException
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -19,139 +26,213 @@ MANIFEST_ACCEPT = ", ".join(
     ]
 )
 USER_AGENT = "cache-warmer/1.0"
+TAG = re.compile(
+    r"[a-z0-9]+(?:(?:[./]|_{1,2}|-+)[a-z0-9]+)*:[\w][\w.-]{0,127}", re.ASCII
+)
 
 
 def scan_cache(registry_dir: str) -> dict:
-    """Return {(image, tag): digest} for all cached image:tag pairs."""
-    repos_dir = Path(registry_dir) / "docker/registry/v2/repositories"
-    result = {}
-    if not repos_dir.is_dir():
-        return result
-    for link_file in repos_dir.rglob("_manifests/tags/*/current/link"):
-        parts = link_file.parts
-        repos_idx = len(repos_dir.parts)
-        try:
-            mfst_idx = parts.index("_manifests", repos_idx)
-        except ValueError:
-            continue
-        image = "/".join(parts[repos_idx:mfst_idx])
-        tag = parts[mfst_idx + 2]
-        try:
-            digest = link_file.read_text().strip()
-        except OSError:
-            continue
-        result[(image, tag)] = digest
+    """Read tag pointers without traversing layer, revision or upload trees."""
+    repos = Path(registry_dir) / "docker/registry/v2/repositories"
+    cached = {}
+    for path, dirs, _ in repos.walk():
+        if "_manifests" in dirs:
+            image = path.relative_to(repos).as_posix()
+            for link in path.glob("_manifests/tags/*/current/link"):
+                try:
+                    cached[image, link.parents[1].name] = link.read_text().strip()
+                except OSError as exc:
+                    logger.warning("Cannot read tag %s: %s", link, exc)
+        dirs[:] = [name for name in dirs if not name.startswith("_")]
+    return cached
+
+
+def _request(url, method="GET", **headers):
+    request = urllib.request.Request(
+        url, method=method, headers={"User-Agent": USER_AGENT, **headers}
+    )
+    return urllib.request.urlopen(request, timeout=HTTP_TIMEOUT)
+
+
+def _digest(value):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", value or ""):
+        raise ValueError("invalid or missing sha256 digest")
+    return value
+
+
+def _upstream(image, tag, tokens, counts):
+    token, expiry = tokens.get(image, (None, 0))
+    if time.monotonic() >= expiry:
+        query = urllib.parse.urlencode(
+            {"service": "registry.docker.io", "scope": f"repository:{image}:pull"}
+        )
+        with _request(f"{AUTH_URL}?{query}") as response:
+            data = json.load(response)
+        if not isinstance(data, dict):
+            raise ValueError("invalid Docker Hub token response")
+        token = data.get("token") or data.get("access_token")
+        if not token:
+            raise ValueError("missing Docker Hub token")
+        tokens[image] = token, time.monotonic() + int(data.get("expires_in", 60))
+    with _request(
+        f"{UPSTREAM_URL}/v2/{image}/manifests/{tag}",
+        "HEAD",
+        Accept=MANIFEST_ACCEPT,
+        Authorization=f"Bearer {token}",
+    ) as response:
+        remaining = response.headers.get("RateLimit-Remaining", "").split(";")[0]
+        if remaining.isdecimal():
+            counts["remaining"] = int(remaining)
+        return _digest(response.headers.get("Docker-Content-Digest"))
+
+
+def _manifest(base, reference, expected):
+    with _request(f"{base}/manifests/{reference}", Accept=MANIFEST_ACCEPT) as response:
+        body = response.read()
+    if f"sha256:{hashlib.sha256(body).hexdigest()}" != expected:
+        raise ValueError(f"mirror manifest differs from {expected}")
+    result = json.loads(body)
+    if not isinstance(result, dict):
+        raise ValueError("invalid manifest")
     return result
 
 
-def _get_token(image: str) -> str | None:
-    scope = f"repository:{urllib.parse.quote(image, safe='/')}:pull"
-    url = f"{AUTH_URL}?service=registry.docker.io&scope={scope}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            data = json.load(resp)
-        return data.get("token") or data.get("access_token")
-    except (urllib.error.URLError, json.JSONDecodeError) as exc:
-        logger.warning("token fetch failed for %s: %s", image, exc)
-        return None
-
-
-def _manifest_digest(
-    base_url: str, image: str, tag: str, timeout: int = HTTP_TIMEOUT, **headers: str
-) -> str | None:
-    """Return the digest the registry at base_url serves for image:tag."""
-    url = (
-        f"{base_url}/v2/{urllib.parse.quote(image, safe='/')}/"
-        f"manifests/{urllib.parse.quote(tag)}"
-    )
-    req = urllib.request.Request(
-        url, headers={"Accept": MANIFEST_ACCEPT, "User-Agent": USER_AGENT, **headers}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp.read()
-            return resp.headers.get("Docker-Content-Digest")
-    except urllib.error.URLError as exc:
-        logger.warning("manifest fetch failed %s %s:%s: %s", base_url, image, tag, exc)
-        return None
-
-
-def get_upstream_digest(image: str, tag: str) -> str | None:
-    """Return the current manifest digest from Docker Hub."""
-    token = _get_token(image)
-    if not token:
-        return None
-    return _manifest_digest(UPSTREAM_URL, image, tag, Authorization=f"Bearer {token}")
-
-
-def _invalidate_tag(registry_dir: str, image: str, tag: str) -> bool:
-    """Delete current/link so the pull-through cache re-fetches on the next request."""
-    current_link = (
-        Path(registry_dir)
-        / "docker/registry/v2/repositories"
-        / image
-        / "_manifests/tags"
-        / tag
-        / "current/link"
-    )
-    try:
-        current_link.unlink()
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError as exc:
-        logger.error("could not invalidate %s:%s: %s", image, tag, exc)
+def _wanted(platform, targets):
+    if not isinstance(platform, dict) or not {"os", "architecture"} <= platform.keys():
         return False
+    name = f"{platform['os']}/{platform['architecture']}"
+    return name in targets or f"{name}/{platform.get('variant', '')}" in targets
 
 
-def _pull_manifest(local_url: str, image: str, tag: str) -> str | None:
-    """Pull manifest through the local registry, returning the digest it served."""
-    return _manifest_digest(local_url, image, tag, timeout=HTTP_TIMEOUT * 5)
+def _verify(source, digest, size, config):
+    hasher = hashlib.sha256()
+    body = bytearray()
+    while size:
+        block = source.read(min(size, 1 << 16))
+        if not block:
+            raise ValueError(f"truncated blob {digest}")
+        hasher.update(block)
+        if config:
+            body.extend(block)
+        size -= len(block)
+    if source.read(1) or f"sha256:{hasher.hexdigest()}" != digest:
+        raise ValueError(f"corrupt blob {digest}")
+    return json.loads(body) if config else None
 
 
-def run(config) -> None:
-    registry_dir = config.docker_registry.cache_dir
-    local_url = config.docker_registry.url.rstrip("/")
-    cached = scan_cache(registry_dir)
-    logger.info("docker registry: %d cached image:tag pairs", len(cached))
+class _Layers:
+    """Reserve descriptor sizes before fetching, including unsuccessful transfers."""
 
-    refreshed = skipped = failed = 0
-    for (image, tag), cached_digest in sorted(cached.items()):
-        upstream_digest = get_upstream_digest(image, tag)
-        if upstream_digest is None:
-            failed += 1
-            continue
-        if upstream_digest == cached_digest:
-            skipped += 1
-            continue
-        logger.info(
-            "update available %s:%s %s -> %s",
-            image,
-            tag,
-            cached_digest[:19],
-            upstream_digest[:19],
-        )
-        if not _invalidate_tag(registry_dir, image, tag):
-            failed += 1
-            continue
-        new_digest = _pull_manifest(local_url, image, tag)
-        if new_digest == upstream_digest:
-            refreshed += 1
-            logger.info("refreshed %s:%s %s", image, tag, new_digest[:19])
+    def __init__(self, cfg, counts):
+        self.blobs = Path(cfg.cache_dir) / "docker/registry/v2/blobs/sha256"
+        self.budget = cfg.layer_budget_bytes
+        self.platforms = cfg.platforms
+        self.counts = counts
+        self.verified = {}
+
+    def _blob(self, base, descriptor, *, config=False):
+        digest = _digest(descriptor["digest"])
+        if digest in self.verified:
+            return self.verified[digest]
+        size = descriptor["size"]
+        if not isinstance(size, int) or size < 0:
+            raise ValueError("invalid blob size")
+        key = digest.removeprefix("sha256:")
+        local = self.blobs / key[:2] / key / "data"
+        if local.is_file():
+            with local.open("rb") as source:
+                data = _verify(source, digest, size, config)
         else:
-            logger.warning(
-                "digest mismatch after refresh %s:%s got=%s want=%s",
-                image,
-                tag,
-                new_digest,
-                upstream_digest,
-            )
-            failed += 1
+            if size > self.budget:
+                self.counts["budget_skipped"] += 1
+                return None
+            self.budget -= size
+            with _request(f"{base}/blobs/{digest}") as response:
+                if int(response.headers.get("Content-Length", size)) != size:
+                    raise ValueError(f"unexpected size for {digest}")
+                data = _verify(response, digest, size, config)
+            self.counts["bytes"] += size
+        self.verified[digest] = data
+        return self.verified[digest]
 
-    logger.info(
-        "docker registry done: refreshed=%d skipped=%d failed=%d",
-        refreshed,
-        skipped,
-        failed,
-    )
+    def warm(self, base, manifest):
+        if "manifests" in manifest:
+            for entry in manifest["manifests"]:
+                if _wanted(
+                    entry["platform"] if "platform" in entry else None, self.platforms
+                ):
+                    digest = _digest(entry["digest"])
+                    child = _manifest(base, digest, digest)
+                    self._image(base, child, entry["platform"])
+        else:
+            self._image(base, manifest, {})
+
+    def _image(self, base, manifest, platform):
+        config = self._blob(base, manifest["config"], config=True)
+        if config is not None and _wanted({**platform, **config}, self.platforms):
+            for layer in manifest["layers"]:
+                self._blob(base, layer)
+
+
+def run(config, demand=None) -> Counter:
+    cfg = config.docker_registry
+    cached = scan_cache(cfg.cache_dir)
+    if not isinstance(cfg.hot_tags, list) or any(
+        not isinstance(ref, str) or not TAG.fullmatch(ref) for ref in cfg.hot_tags
+    ):
+        raise ValueError("hot_tags must contain Docker Hub repository:tag references")
+    hot = {ref: rank for rank, ref in enumerate(cfg.hot_tags)}
+    for ref in hot:
+        image, tag = ref.rsplit(":", 1)
+        cached.setdefault((image, tag), None)
+    counts = Counter()
+    queue = []
+    for (image, tag), digest in cached.items():
+        ref = f"{image}:{tag}"
+        hits = demand.get(ref, 0) if demand is not None else 0
+        if (
+            not TAG.fullmatch(ref)
+            or image.startswith(tuple(cfg.exclude_prefixes))
+            or (demand is not None and hits <= 0 and ref not in hot)
+        ):
+            counts["excluded"] += 1
+            continue
+        queue.append((hot.get(ref, len(hot)), -hits, image, tag, digest))
+
+    tokens = {}
+    layers = _Layers(cfg, counts)
+    start = time.monotonic()
+    for index, (_, _, image, tag, cached_digest) in enumerate(sorted(queue), 1):
+        ref = f"{image}:{tag}"
+        logger.info(
+            "Docker %d/%d %s after %.1fs",
+            index,
+            len(queue),
+            ref,
+            time.monotonic() - start,
+        )
+        try:
+            digest = _upstream(image, tag, tokens, counts)
+            changed = cached_digest != digest
+            warm = ref in hot and cfg.layer_budget_bytes > 0
+            if (changed or warm) and counts.get("remaining") == 0:
+                counts["rate_limited"] += len(queue) - index + 1
+                break
+            if changed or warm:
+                base = f"{cfg.url.rstrip('/')}/v2/{image}"
+                manifest = _manifest(base, tag, digest)
+                if warm:
+                    layers.warm(base, manifest)
+            counts["refreshed" if changed else "unchanged"] += 1
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Docker %s: %s", ref, exc)
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                counts["remaining"] = 0
+                counts["rate_limited"] += 1
+            else:
+                counts["failed"] += 1
+        if counts.get("remaining") == 0:
+            counts["rate_limited"] += len(queue) - index
+            break
+    logger.info("Docker registry done: %s", counts)
+    return counts
