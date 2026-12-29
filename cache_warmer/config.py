@@ -37,22 +37,33 @@ class DockerRegistryConfig:
 
 
 @dataclasses.dataclass
+class WindowsUpdateConfig:
+    url: str
+    budget_bytes: int = 0
+    timeout_seconds: int = 600
+    seeds: list[dict] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
 class Config:
     schedule: ScheduleConfig
     apt_cacher_ng: AcngConfig
     proxpi: ProxpiConfig
     docker_registry: DockerRegistryConfig | None = None
     demand_file: str | None = None
+    windows_update: WindowsUpdateConfig | None = None
 
 
 def load(path: str) -> Config:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
     dr = data.get("docker_registry")
+    windows = data.get("windows_update")
     return Config(
         schedule=ScheduleConfig(**data["schedule"]),
         apt_cacher_ng=AcngConfig(**data["apt_cacher_ng"]),
         proxpi=ProxpiConfig(**data["proxpi"]),
         docker_registry=DockerRegistryConfig(**dr) if dr else None,
         demand_file=data.get("demand_file"),
+        windows_update=WindowsUpdateConfig(**windows) if windows else None,
     )

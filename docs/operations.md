@@ -23,3 +23,28 @@ The registry cache is read-only. Configure explicit `hot_tags` and a positive
 the scan. Proxpi redirects are counted separately. Only files observed on
 disk at the end of the scan count as warmed. A late background download
 can remain unverified until the next traffic report.
+
+## Windows Update
+
+Point `windows_update.url` at a trusted HTTP cache that slices Microsoft
+downloads into 1 MiB ranges and returns its cache status in `X-Cache`.
+Set a positive `budget_bytes` for candidate slices per run. A hit still
+consumes the candidate budget. Verification reads and upstream overhead
+are outside this budget. The worker stops scheduling requests after
+`timeout_seconds` (default 600).
+
+With `demand_file`, add a `windows` array to the report. Each record contains
+the lowercase `host`, query-free `path`, total byte `size` and `seen` list
+of zero-based slice indexes. Supply successful client and warmer slices.
+The worker fills the smallest outstanding downloads first, then the
+shortest gaps, preserving report order on ties. Use `windows_update.seeds`
+for independently verified payloads before client activity. Supply the same
+fields and omit `seen`. Without a report only seeds are considered.
+
+The supported targets are hash-named update packages on
+`download.windowsupdate.com` or `dl.delivery.mp.microsoft.com` and its
+subdomains, and streaming file UUIDs on those hosts. The worker contacts
+only the configured cache, rejects redirects and checks response lengths
+and ranges. The `windows` backend counts new bytes only after a repeat
+request returns the same bytes with a cache hit. Windows clients remain
+responsible for update selection and signature verification.

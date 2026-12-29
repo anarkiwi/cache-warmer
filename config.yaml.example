@@ -24,3 +24,9 @@ docker_registry:
   hot_tags: []
   platforms: ["linux/amd64", "linux/arm64"]
   layer_budget_bytes: 0
+
+# windows_update:
+#   url: http://windows-cache:3129
+#   budget_bytes: 134217728
+#   timeout_seconds: 600
+#   seeds: []

@@ -18,6 +18,7 @@ def test_once_per_day_and_failure_isolation(tmp_path):
             "proxpi": {"a": 1},
             "recent": ["b"],
             "registry": {},
+            "windows": [{"size": 10}],
             "metrics": {"disk_bytes": 12},
         },
     )
@@ -26,12 +27,14 @@ def test_once_per_day_and_failure_isolation(tmp_path):
         patch.object(
             main.proxpi, "run", return_value={"success": 1, "bytes": 25}
         ) as pip,
+        patch.object(main.windows, "run", return_value={"bytes": 10}) as windows,
         patch.object(
             main.registry, "run", return_value={"remaining": 2, "rate_limited": 3}
         ),
     ):
         main.run_day(cfg, path, now)
         main.run_day(cfg, path, now)
+        windows.assert_called_once_with(cfg, demand=[{"size": 10}])
         pip.assert_called_once_with(cfg, demand={"a": 1}, recent=["b"])
     results = main.read_json(path)["results"]
     assert results["apt"]["ok"] == 0 and results["registry"]["ok"] == 0
@@ -55,3 +58,4 @@ def test_missing_report_blocks_speculation(tmp_path):
     results = main.read_json(path)["results"]
     assert results["proxpi"]["ok"] == 0
     assert "registry" not in results
+    assert results["windows"]["ok"] == 0
