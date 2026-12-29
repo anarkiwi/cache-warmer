@@ -29,4 +29,5 @@ docker_registry:
 #   url: http://windows-cache:3129
 #   budget_bytes: 134217728
 #   timeout_seconds: 600
+#   msrt_x64: true
 #   seeds: []

@@ -43,8 +43,18 @@ fields and omit `seen`. Without a report only seeds are considered.
 
 The supported targets are hash-named update packages on
 `download.windowsupdate.com` or `dl.delivery.mp.microsoft.com` and its
-subdomains, and streaming file UUIDs on those hosts. The worker contacts
+subdomains, and streaming file UUIDs on those hosts. The slice downloader contacts
 only the configured cache, rejects redirects and checks response lengths
 and ranges. The `windows` backend counts new bytes only after a repeat
 request returns the same bytes with a cache hit. Windows clients remain
 responsible for update selection and signature verification.
+
+Set `msrt_x64: true` under `windows_update` to check Microsoft Update Catalog
+for the latest Windows 11 x64 Malicious Software Removal Tool (KB890830).
+The worker queries the catalog over HTTPS, matches version, path and size,
+and fetches all slices through the local cache if the package fits the budget.
+The complete SHA-256 must match the catalog before the worker records it in
+`msrt-x64.sha256` beside the state file. Each release is seeded once.
+Delete that marker to seed it again after clearing the cache. The catalog
+HTML can change. A lookup failure marks the backend failed and leaves the
+budget available for demand-driven work.
