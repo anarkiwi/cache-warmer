@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from prometheus_client import CollectorRegistry, start_http_server
 from prometheus_client.core import GaugeMetricFamily
 
-from cache_warmer import acng, config, proxpi, registry, scheduler
+from cache_warmer import acng, config, proxpi, registry, scheduler, windows
 
 logger = logging.getLogger(__name__)
 FAILURES = {"failed", "rate_limited", "unverified"}
@@ -42,8 +42,11 @@ def run_day(cfg, path, now):
         ("apt", acng.run),
         ("proxpi", proxpi.run),
         ("registry", registry.run),
+        ("windows", windows.run),
     ]:
         if backend == "registry" and not cfg.docker_registry:
+            continue
+        if backend == "windows" and not cfg.windows_update:
             continue
         started = time.time()
         logger.info("Starting %s", backend)

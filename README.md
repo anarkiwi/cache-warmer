@@ -1,6 +1,6 @@
 # cache-warmer
 
-Refresh signed APT indexes, Proxpi files and Docker Hub mirror entries once
+Refresh APT indexes, Proxpi files, Docker Hub entries and Windows Update slices once
 per local day. Expose the last run as Prometheus gauges on port 9817.
 
 Build with `docker build -t cache-warmer .`. Mount [the configuration](config.yaml.example)
