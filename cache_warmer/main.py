@@ -52,6 +52,8 @@ def run_day(cfg, path, now):
         logger.info("Starting %s", backend)
         try:
             kwargs = {}
+            if backend == "windows" and cfg.windows_update.msrt_x64 is True:
+                kwargs["marker"] = path.with_name("msrt-x64.sha256")
             if cfg.demand_file and backend != "apt":
                 data = read_json(cfg.demand_file)
                 if started - data.get("timestamp", 0) > 86400:

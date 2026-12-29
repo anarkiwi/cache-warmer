@@ -41,6 +41,7 @@ class WindowsUpdateConfig:
     url: str
     budget_bytes: int = 0
     timeout_seconds: int = 600
+    msrt_x64: bool = False
     seeds: list[dict] = dataclasses.field(default_factory=list)
 
 

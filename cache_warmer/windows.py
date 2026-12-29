@@ -1,5 +1,6 @@
 """Warm missing Windows Update slices through a local HTTP cache."""
 
+import hashlib
 import logging
 import re
 import time
@@ -10,6 +11,8 @@ from itertools import chain, pairwise
 from urllib.parse import urlsplit
 
 from tqdm import tqdm
+
+from cache_warmer import catalog
 
 logger = logging.getLogger(__name__)
 SLICE = 1 << 20
@@ -75,7 +78,52 @@ def _fetch(target, key, start, length, deadline):
             return response.getheader("X-Cache"), payload
 
 
-def run(cfg, demand=()):
+def _slice(target, key, offset, length, deadline):
+    status, payload = _fetch(target, key, offset, length, deadline)
+    if status == "HIT":
+        return payload, False
+    if status in {"MISS", "EXPIRED"} and _fetch(
+        target, key, offset, length, deadline
+    ) == ("HIT", payload):
+        return payload, True
+    return None, False
+
+
+def _msrt(target, marker, budget, deadline, counts):
+    try:
+        key, expected = catalog.msrt()
+    except (HTTPException, OSError, ValueError) as exc:
+        logger.warning("MSRT catalog failed: %s", exc)
+        counts["failed"] += 1
+        return None, 0
+    if marker.is_file() and marker.read_text(encoding="ascii") == expected:
+        counts["current"] += 1
+        return key, 0
+    if key[2] > budget:
+        counts["deferred"] += 1
+        return key, 0
+    digest = hashlib.sha256()
+    warmed = 0
+    used = 0
+    for offset in tqdm(range(0, key[2], SLICE), desc="MSRT x64", unit="slice"):
+        length = min(SLICE, key[2] - offset)
+        used += length
+        payload, fresh = _slice(target, key, offset, length, deadline)
+        if payload is None:
+            counts["unverified"] += 1
+            return key, used
+        digest.update(payload)
+        if fresh:
+            warmed += length
+    if digest.hexdigest() != expected:
+        raise ValueError("MSRT SHA-256 differs from Microsoft Update Catalog")
+    marker.write_text(expected, encoding="ascii")
+    counts["msrt"] += 1
+    counts["bytes"] += warmed
+    return key, used
+
+
+def run(cfg, demand=(), marker=None):
     config = cfg.windows_update
     target = urlsplit(config.url)
     if target.scheme != "http" or not target.hostname or target.path.strip("/"):
@@ -85,6 +133,10 @@ def run(cfg, demand=()):
     counts = Counter()
     failed = set()
     gaps = _gaps(chain(config.seeds, demand))
+    if marker and budget:
+        key, used = _msrt(target.netloc, marker, budget, deadline, counts)
+        budget -= used
+        gaps = [gap for gap in gaps if gap[2] != key]
     for _, _, key, start, end in tqdm(gaps, desc="Windows Update", unit="gap"):
         if key in failed:
             continue
@@ -96,17 +148,16 @@ def run(cfg, demand=()):
                 return counts
             budget -= length
             try:
-                status, payload = _fetch(target.netloc, key, offset, length, deadline)
-                if status == "HIT":
-                    counts["cached"] += 1
-                    continue
-                if status in {"MISS", "EXPIRED"} and _fetch(
-                    target.netloc, key, offset, length, deadline
-                ) == ("HIT", payload):
+                payload, fresh = _slice(target.netloc, key, offset, length, deadline)
+                if payload is None:
+                    counts["unverified"] += 1
+                elif fresh:
                     counts["warmed"] += 1
                     counts["bytes"] += length
                     continue
-                counts["unverified"] += 1
+                else:
+                    counts["cached"] += 1
+                    continue
             except (HTTPException, OSError, ValueError) as exc:
                 logger.warning("Windows Update cache failed: %s", exc)
                 counts["failed"] += 1
