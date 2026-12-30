@@ -11,7 +11,7 @@ dependencies = [
     "packaging>=26.4",
     "pyyaml>=6.0.5",
     "prometheus-client>=0.21",
-    "tqdm>=4.67",
+    "tqdm>=4.70.2",
 ]
 
 [tool.setuptools.packages.find]
